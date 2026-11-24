@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
@@ -94,6 +94,24 @@ def parse_group(raw: str):
     return value, prefix, 2000 + int(yy), num
 
 
+# --- ИМЯ ---
+NAME_RE = re.compile(r"[A-Za-zА-ЯЁа-яё]{2,30}(?:-[A-Za-zА-ЯЁа-яё]{2,30})?")
+
+
+def validate_name(raw: str):
+    """Возвращает нормализованное имя или None, если ввод некорректен."""
+    name = raw.strip()
+    if not NAME_RE.fullmatch(name):
+        return None
+    # Три одинаковые буквы подряд (аааа, еееее) — не имя
+    if re.search(r"(.)\1\1", name.lower()):
+        return None
+    # Смесь кириллицы и латиницы — ошибка раскладки или мусор
+    if re.search(r"[А-Яа-яЁё]", name) and re.search(r"[A-Za-z]", name):
+        return None
+    return "-".join(part.capitalize() for part in name.split("-"))
+
+
 def describe_group(group_number) -> str:
     if not group_number:
         return "Не указана"
@@ -113,12 +131,15 @@ def describe_group(group_number) -> str:
 
 
 def address_name(full_name, fallback: str = "") -> str:
+    """Как обращаться к пользователю: имя из записи (новые — только имя, старые — ФИО)."""
     parts = (full_name or "").split()
     if len(parts) >= 3:
         return f"{parts[1]} {parts[2]}"
     if len(parts) == 2:
         return parts[1]
-    return fallback or (full_name or "")
+    if len(parts) == 1:
+        return parts[0]
+    return fallback or ""
 
 
 TITLES = {1: "🌱 Новичок", 2: "📚 Студент", 3: "🎓 Отличник", 4: "🏆 Магистр", 5: "👑 Легенда"}
@@ -177,7 +198,6 @@ async def report_error(message: types.Message, where: str, e: Exception):
 
 
 # --- БАЗА ДАННЫХ ---
-
 async def get_db_pool():
     global db_pool
     if db_pool is None:
@@ -199,6 +219,7 @@ async def init_db():
     if not pool:
         print("⚠️ БД недоступна, таблицы не созданы")
         return
+
     for attempt in range(3):
         try:
             async with pool.acquire() as conn:
@@ -391,7 +412,6 @@ async def log_action(chat_id: int, user_name: str, action: str, details: str = "
 
 
 # --- КЛАВИАТУРЫ ---
-
 BTN_ADD = "➕ Добавить дедлайн"
 BTN_LIST = "📋 Мои дедлайны"
 BTN_DONE = "✅ Выполнить"
@@ -445,7 +465,6 @@ def get_admin_keyboard():
 
 
 # --- ПРОВЕРКА РЕГИСТРАЦИИ ---
-
 async def check_registered(message: types.Message) -> bool:
     if is_admin(message.chat.id):
         await ensure_user(message.chat.id, message.from_user.username or "anon", message.from_user.first_name)
@@ -453,7 +472,7 @@ async def check_registered(message: types.Message) -> bool:
     if not await is_registered(message.chat.id):
         await message.answer(
             "⚠️ <b>Сначала зарегистрируйся!</b>\n\n"
-            "Используй команду /register, чтобы ввести ФИО и номер группы.\n"
+            "Используй команду /register, чтобы ввести имя и номер группы.\n"
             "После регистрации станут доступны все функции.",
             parse_mode="HTML"
         )
@@ -462,7 +481,6 @@ async def check_registered(message: types.Message) -> bool:
 
 
 # --- РЕГИСТРАЦИЯ ---
-
 @dp.message(Command('cancel'))
 async def cmd_cancel(message: types.Message, state: FSMContext):
     await state.clear()
@@ -478,8 +496,8 @@ async def cmd_register(message: types.Message, state: FSMContext):
     await ensure_user(message.chat.id, message.from_user.username or "anon", message.from_user.first_name)
     await message.answer(
         "📝 <b>Регистрация</b>\n\n"
-        "Введи своё ФИО:\n"
-        "Пример: <code>Иванов Иван Иванович</code>\n\n"
+        "Введи своё имя (только имя, без фамилии):\n"
+        "Пример: <code>Иван</code>\n\n"
         "Отмена: /cancel",
         parse_mode="HTML"
     )
@@ -488,16 +506,23 @@ async def cmd_register(message: types.Message, state: FSMContext):
 
 @dp.message(RegisterStates.waiting_for_name, F.text)
 async def process_name(message: types.Message, state: FSMContext):
-    full_name = message.text.strip()
-    if full_name.startswith("/"):
-        await message.answer("Введи ФИО текстом или отправь /cancel для отмены.")
+    raw = message.text.strip()
+    if raw.startswith("/"):
+        await message.answer("Введи имя текстом или отправь /cancel для отмены.")
         return
-    if len(full_name) < 3 or len(full_name) > 100:
-        await message.answer("❌ ФИО должно быть длиной от 3 до 100 символов. Попробуй ещё раз.")
+    name = validate_name(raw)
+    if not name:
+        await message.answer(
+            "❌ Это не похоже на имя. Введи корректные данные.\n\n"
+            "Нужно <b>только имя</b> русскими или латинскими буквами, от 2 до 30 символов.\n"
+            "Пример: <code>Иван</code>\n\n"
+            "Отмена: /cancel",
+            parse_mode="HTML"
+        )
         return
-    await state.update_data(full_name=full_name)
+    await state.update_data(name=name)
     await message.answer(
-        f"✅ ФИО сохранено: <b>{esc(full_name)}</b>\n\n"
+        f"✅ Имя сохранено: <b>{esc(name)}</b>\n\n"
         "Теперь введи номер группы:\n"
         "Пример: <code>МО250</code>, <code>ГМУ230</code>, <code>ЭО240</code>\n"
         "(буквы направления + год поступления + номер)",
@@ -509,22 +534,22 @@ async def process_name(message: types.Message, state: FSMContext):
 @dp.message(RegisterStates.waiting_for_group, F.text)
 async def process_group(message: types.Message, state: FSMContext):
     data = await state.get_data()
-    full_name = data.get('full_name')
-    group_number = message.text.strip()
-    if group_number.startswith("/"):
+    name = data.get('name')
+    raw = message.text.strip()
+    if raw.startswith("/"):
         await message.answer("Введи номер группы текстом или отправь /cancel для отмены.")
         return
-    parsed = parse_group(group_number)
+    parsed = parse_group(raw)
     if not parsed or not (2015 <= parsed[2] <= today_date().year):
         await message.answer(
-            "❌ Не понял номер группы.\n\n"
+            "❌ Некорректный номер группы. Введи корректные данные.\n\n"
             "Формат: буквы направления + год поступления (2 цифры) + номер.\n"
             "Примеры: <code>МО250</code>, <code>ГМУ230</code>, <code>ЭО240</code>",
             parse_mode="HTML"
         )
         return
     group_number = parsed[0]
-    if not full_name:
+    if not name:
         await state.clear()
         await message.answer("⚠️ Что-то пошло не так. Начни заново: /register")
         return
@@ -536,17 +561,17 @@ async def process_group(message: types.Message, state: FSMContext):
         async with pool.acquire() as conn:
             await conn.execute(
                 "UPDATE users SET full_name = $1, group_number = $2, is_registered = TRUE WHERE chat_id = $3",
-                full_name, group_number, message.chat.id
+                name, group_number, message.chat.id
             )
     except Exception as e:
         print(f"Ошибка регистрации: {e!r}")
         await message.answer("❌ Не удалось сохранить данные. Попробуй ещё раз.")
         return
     await state.clear()
-    await log_action(message.chat.id, full_name, "register", f"Группа: {group_number}")
+    await log_action(message.chat.id, name, "register", f"Группа: {group_number}")
     await message.answer(
-        f"✅ <b>Регистрация завершена, {esc(address_name(full_name))}!</b>\n\n"
-        f"👤 ФИО: {esc(full_name)}\n"
+        f"✅ <b>Регистрация завершена, {esc(name)}!</b>\n\n"
+        f"👤 Имя: {esc(name)}\n"
         f"🎓 Группа: {describe_group(group_number)}\n\n"
         f"Теперь тебе доступны все команды!\n"
         f"Используй /help для просмотра списка.",
@@ -555,8 +580,13 @@ async def process_group(message: types.Message, state: FSMContext):
     )
 
 
-# --- ЗВАНИЯ И УРОВНИ (для всех) ---
+@dp.message(StateFilter(RegisterStates.waiting_for_name, RegisterStates.waiting_for_group))
+async def process_register_non_text(message: types.Message):
+    # Стикер, фото, голосовое и т.п. во время регистрации
+    await message.answer("❌ Нужен текст. Введи данные текстом или отправь /cancel для отмены.")
 
+
+# --- ЗВАНИЯ И УРОВНИ (для всех) ---
 @dp.message(Command('levels'))
 @dp.message(F.text == BTN_LEVELS)
 async def cmd_levels(message: types.Message):
@@ -571,7 +601,6 @@ async def cmd_levels(message: types.Message):
         except Exception as e:
             print(f"Ошибка levels: {e}")
     user_level = level_for_xp(user_xp)
-
     text = (
         "╔══════════════════════════╗\n"
         "        🏅 <b>ЗВАНИЯ И УРОВНИ</b>\n"
@@ -579,7 +608,6 @@ async def cmd_levels(message: types.Message):
         "Выполняй дедлайны, получай XP и повышай свой статус!\n\n"
         f"{levels_scale_text()}\n\n"
     )
-
     if await is_registered(message.chat.id) or user_xp > 0:
         progress, to_next = level_progress(user_xp)
         bar = "█" * (progress // 10) + "░" * (10 - progress // 10)
@@ -594,19 +622,16 @@ async def cmd_levels(message: types.Message):
             f"📊 [{bar}] {progress}%\n"
             f"💡 {to_next_text}\n\n"
         )
-
     text += (
         "💰 <b>Как получить XP:</b>\n"
         f"• Добавить дедлайн: +{XP_ADD_DEADLINE} XP\n"
         f"• Выполнить дедлайн: +{XP_DONE_DEADLINE} XP\n\n"
         "💡 <i>Совет: регулярное выполнение задач — ключ к званию Легенды!</i>"
     )
-
     await message.answer(text, parse_mode="HTML")
 
 
 # --- АДМИН: FSM ---
-
 @dp.message(AdminStates.waiting_for_broadcast, F.text)
 async def process_broadcast(message: types.Message, state: FSMContext):
     if not is_admin(message.chat.id):
@@ -657,7 +682,6 @@ async def process_givexp_amount(message: types.Message, state: FSMContext):
     data = await state.get_data()
     target_id = data['target_id']
     await state.clear()
-
     new_level = await add_xp(target_id, amount)
     if new_level:
         await message.answer(
@@ -714,7 +738,6 @@ async def process_takexp_amount(message: types.Message, state: FSMContext):
     data = await state.get_data()
     target_id = data['target_id']
     await state.clear()
-
     new_level = await add_xp(target_id, -amount)
     if new_level:
         await message.answer(
@@ -760,20 +783,17 @@ async def show_user_deadlines(message: types.Message, target_chat_id: int):
             )
             name = (user['full_name'] or user['username'] or "Неизвестно") if user else "Неизвестно"
             group = user['group_number'] if user else None
-
             rows = await conn.fetch(
                 "SELECT id, subject, deadline_date, deadline_time, is_done, description FROM deadlines "
                 "WHERE chat_id = $1 ORDER BY is_done, to_date(deadline_date, 'DD.MM.YYYY'), deadline_time",
                 target_chat_id
             )
-
         if not rows:
             await message.answer(
                 f"📭 У пользователя {esc(name)} (ID: {target_chat_id}) нет дедлайнов.",
                 reply_markup=get_admin_keyboard()
             )
             return
-
         group_text = f" (гр. {esc(group)})" if group else ""
         text = f"📋 <b>Дедлайны пользователя:</b>\n{esc(name)}{group_text} (ID: {target_chat_id})\n\n"
         for row in rows:
@@ -785,7 +805,6 @@ async def show_user_deadlines(message: types.Message, target_chat_id: int):
             if row.get('description'):
                 text += f"   📝 {esc(row['description'])}\n"
             text += "\n"
-
         await send_long(message, text, parse_mode="HTML", reply_markup=get_admin_keyboard())
     except Exception as e:
         await report_error(message, "просмотра дедлайнов юзера", e)
@@ -805,14 +824,14 @@ async def process_resetuser_id(message: types.Message, state: FSMContext):
     except ValueError:
         await message.answer("❌ ID должен быть числом. Попробуй ещё раз или /cancel для отмены.")
         return
-    
+
     await state.clear()
-    
+
     pool = await get_db_pool()
     if not pool:
         await message.answer("⚠️ База данных недоступна", reply_markup=get_admin_keyboard())
         return
-    
+
     try:
         async with pool.acquire() as conn:
             # Сначала проверяем, существует ли пользователь
@@ -823,17 +842,17 @@ async def process_resetuser_id(message: types.Message, state: FSMContext):
                     reply_markup=get_admin_keyboard()
                 )
                 return
-            
+
             name = user['full_name'] or user['username'] or "Неизвестно"
-            
+
             # Удаляем дедлайны
             await conn.execute("DELETE FROM deadlines WHERE chat_id = $1", target_id)
             # Удаляем профиль
             await conn.execute("DELETE FROM users WHERE chat_id = $1", target_id)
-        
+
         await message.answer(
             f"✅ Пользователь <b>{esc(name)}</b> (ID: {target_id}) полностью удалён!\n"
-            f"️ Все дедлайны и прогресс стёрты.",
+            f"Все дедлайны и прогресс стёрты.",
             reply_markup=get_admin_keyboard(),
             parse_mode="HTML"
         )
@@ -843,12 +862,10 @@ async def process_resetuser_id(message: types.Message, state: FSMContext):
 
 
 # --- ОБЫЧНЫЕ КОМАНДЫ ---
-
 @dp.message(Command('start'))
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
     await ensure_user(message.chat.id, message.from_user.username or "anon", message.from_user.first_name)
-
     if is_admin(message.chat.id) or await is_registered(message.chat.id):
         user_info = await get_user_info(message.chat.id)
         if user_info:
@@ -875,7 +892,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
             f"╚══════════════════════════╝\n\n"
             f"Я <b>DeadLine Bot</b> — бот для управления дедлайнами 🎓\n\n"
             f"⚠️ <b>Сначала зарегистрируйся!</b>\n\n"
-            f"Используй команду /register, чтобы ввести ФИО и номер группы.\n"
+            f"Используй команду /register, чтобы ввести имя и номер группы.\n"
             f"После регистрации станут доступны все функции.\n\n"
             f"Используй /help, чтобы узнать команды."
         )
@@ -893,7 +910,7 @@ async def cmd_help(message: types.Message):
         "🚀 <b>Основные команды:</b>\n"
         "• /start — приветствие\n"
         "• /help — эта справка\n"
-        "• /register — регистрация (ФИО и группа)\n"
+        "• /register — регистрация (имя и группа)\n"
         "• /cancel — отменить текущее действие\n\n"
         "📚 <b>Дедлайны (после регистрации):</b>\n"
         f"• /add &lt;предмет&gt; &lt;ДД.ММ.ГГГГ&gt; [ЧЧ:ММ] [описание] — добавить (+{XP_ADD_DEADLINE} XP)\n"
@@ -924,22 +941,18 @@ def add_usage() -> str:
 async def cmd_add(message: types.Message):
     if not await check_registered(message):
         return
-
     args = message.text.split(maxsplit=1)
     if len(args) < 2:
         await message.answer(add_usage(), parse_mode="HTML")
         return
-
     # Ищем дату ДД.ММ.ГГГГ
     date_match = re.search(r'(\d{2}\.\d{2}\.\d{4})', args[1])
     if not date_match:
         await message.answer("❌ Не нашёл дату. Используй формат ДД.ММ.ГГГГ\n\n" + add_usage(), parse_mode="HTML")
         return
-
     date_str = date_match.group(1)
     date_pos = date_match.start()
     after_date = args[1][date_match.end():].strip()  # всё после даты
-
     # Ищем время ЧЧ:ММ сразу после даты
     time_match = re.match(r'(\d{2}:\d{2})(?:\s|$)', after_date)
     if time_match:
@@ -948,9 +961,7 @@ async def cmd_add(message: types.Message):
     else:
         time_str = DEFAULT_TIME
         description = after_date
-
     subject = args[1][:date_pos].strip()
-
     if not subject:
         await message.answer("❌ Не указано название предмета.")
         return
@@ -960,7 +971,6 @@ async def cmd_add(message: types.Message):
     if len(description) > 500:
         await message.answer("❌ Описание слишком длинное (макс. 500 символов).")
         return
-
     try:
         datetime.strptime(date_str, "%d.%m.%Y")
     except ValueError:
@@ -971,12 +981,10 @@ async def cmd_add(message: types.Message):
     except ValueError:
         await message.answer("❌ Неверное время. Используй формат ЧЧ:ММ (например 14:30)")
         return
-
     deadline_dt = datetime.strptime(f"{date_str} {time_str}", "%d.%m.%Y %H:%M").replace(tzinfo=TZ)
     if deadline_dt < datetime.now(TZ):
         await message.answer("❌ Этот срок уже прошёл. Укажи будущую дату и время.")
         return
-
     pool = await get_db_pool()
     if not pool:
         await message.answer("⚠️ База данных недоступна.")
@@ -989,7 +997,6 @@ async def cmd_add(message: types.Message):
                 message.chat.id, subject, date_str, time_str, description
             )
         new_level = await add_xp(message.chat.id, XP_ADD_DEADLINE)
-
         desc_text = f"\n📝 {esc(description)}" if description else ""
         time_text = f" в {time_str}" if time_str != DEFAULT_TIME else ""
         await message.answer(
@@ -1167,7 +1174,7 @@ async def cmd_profile(message: types.Message):
             f"╔══════════════════════════╗\n"
             f"        👤 <b>ТВОЙ ПРОФИЛЬ</b>\n"
             f"╚══════════════════════════╝\n\n"
-            f"👤 <b>ФИО:</b> {display_name}\n"
+            f"👤 <b>Имя:</b> {display_name}\n"
             f"🎓 <b>Группа:</b> {group_number}\n"
             f"🏆 <b>Уровень:</b> {level} — {get_title(level)}\n"
             f"⭐ <b>XP:</b> {xp} ({to_next_text})\n"
@@ -1213,7 +1220,6 @@ async def cmd_rating(message: types.Message):
 
 
 # --- АДМИН: логика ---
-
 async def admin_stats(message: types.Message):
     pool = await get_db_pool()
     if not pool:
@@ -1331,12 +1337,10 @@ async def admin_analytics(message: types.Message):
         if not rows:
             await message.answer("📈 Пока недостаточно данных для аналитики.")
             return
-
         medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
         text = "📈 <b>ТОП-5 самых популярных предметов:</b>\n\n"
         for i, row in enumerate(rows):
             text += f"{medals[i]} <b>{esc(row['subject'])}</b> — {row['cnt']} дедлайн(ов)\n"
-
         text += "\n💡 <i>Эти данные помогают понять, по каким предметам у студентов наибольшая нагрузка.</i>"
         await message.answer(text, parse_mode="HTML")
     except Exception as e:
@@ -1344,7 +1348,6 @@ async def admin_analytics(message: types.Message):
 
 
 # --- АДМИН-КОМАНДЫ ---
-
 @dp.message(Command('admin'))
 async def cmd_admin(message: types.Message):
     if not is_admin(message.chat.id):
@@ -1415,41 +1418,40 @@ async def cmd_resetuser(message: types.Message):
     if not is_admin(message.chat.id):
         await message.answer("⛔ Доступ запрещён!")
         return
-    
+
     args = message.text.split()
     if len(args) < 2:
         await message.answer(
-            "❌ Формат: /resetuser <chat_id>\n"
+            "❌ Формат: /resetuser &lt;chat_id&gt;\n"
             "Пример: <code>/resetuser -100123456789</code>\n"
-            "⚠️ Будь осторожен, это удалит все дедлайны и прогресс!", 
+            "⚠️ Будь осторожен, это удалит все дедлайны и прогресс!",
             parse_mode="HTML"
         )
         return
-    
+
     try:
         target_id = int(args[1])
     except ValueError:
         await message.answer("❌ ID должен быть числом.")
         return
-
     pool = await get_db_pool()
     if not pool:
         return
-        
+
     try:
         async with pool.acquire() as conn:
             # Удаляем дедлайны
             await conn.execute("DELETE FROM deadlines WHERE chat_id = $1", target_id)
             # Удаляем профиль пользователя
             await conn.execute("DELETE FROM users WHERE chat_id = $1", target_id)
-            
+
         await message.answer(f"✅ Пользователь/группа с ID <code>{target_id}</code> полностью удалён из базы данных!", parse_mode="HTML")
         await log_action(message.chat.id, "admin", "resetuser", f"Target: {target_id}")
     except Exception as e:
         await report_error(message, "сброса пользователя", e)
 
-# --- ОБРАБОТЧИКИ КНОПОК ---
 
+# --- ОБРАБОТЧИКИ КНОПОК ---
 @dp.message(F.text == BTN_ADD)
 async def btn_add(message: types.Message):
     if not await check_registered(message):
@@ -1590,17 +1592,17 @@ async def btn_admin_givexp(message: types.Message, state: FSMContext):
 @dp.message(F.text == BTN_RESETUSER)
 async def btn_admin_resetuser(message: types.Message, state: FSMContext):
     if not is_admin(message.chat.id):
-        await message.answer(" Доступ запрещён!")
+        await message.answer("⛔ Доступ запрещён!")
         return
     await state.set_state(AdminStates.waiting_for_resetuser_id)
     await message.answer(
-        "️ <b>Сбросить пользователя</b>\n\n"
+        "🗑️ <b>Сбросить пользователя</b>\n\n"
         "Введи ID пользователя или группы (chat_id):\n"
         "Пример: <code>123456789</code> или <code>-100123456789</code>\n\n"
         "⚠️ <b>Внимание!</b> Это удалит:\n"
         "• Весь прогресс (XP, уровень)\n"
         "• Все дедлайны\n"
-        "• ФИО и группу\n\n"
+        "• Имя и группу\n\n"
         "Отмена: /cancel",
         parse_mode="HTML"
     )
@@ -1637,7 +1639,6 @@ async def btn_admin_userdeadlines(message: types.Message, state: FSMContext):
 
 
 # --- НАПОМИНАНИЯ ---
-
 async def send_reminders(chat_id: int = None) -> int:
     pool = await get_db_pool()
     if not pool:
@@ -1704,6 +1705,18 @@ async def reminder_loop():
         except Exception as e:
             print(f"Ошибка reminder_loop: {e}")
         await asyncio.sleep(REMINDER_INTERVAL)
+
+
+# --- НЕИЗВЕСТНЫЕ СООБЩЕНИЯ (ДОЛЖЕН БЫТЬ ПОСЛЕДНИМ ОБРАБОТЧИКОМ) ---
+@dp.message(StateFilter(None))
+async def unknown_message(message: types.Message):
+    """Срабатывает на любой ввод, который не подошёл ни под команду, кнопку или состояние."""
+    if message.text and message.text.startswith("/"):
+        text = "❓ Такой команды нет. Список команд: /help"
+    else:
+        text = "🤔 Не понял сообщение. Выбери действие в меню или напиши /help."
+    kb = get_admin_keyboard() if is_admin(message.chat.id) else get_main_keyboard()
+    await message.answer(text, reply_markup=kb)
 
 
 # --- Flask ---
