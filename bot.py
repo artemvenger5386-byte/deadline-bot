@@ -563,8 +563,8 @@ async def _register_request(pool, chat_id: int, now: datetime):
                 duration = BAN_DURATIONS[min(violations, MAX_LEVEL)]
                 ban_until = now + duration if duration else None
                 is_banned, banned_at, last_violation_at = True, now, now
-                requests.pop()  # заблокированный запрос в историю не записываем
-                hour_count = len(requests)
+                # Бан выдан — история запросов больше не нужна: очищаем, чтобы строка не копила мусор
+                requests = []
                 action = ("ban", (violations, ban_until, short_count, hour_count))
             elif short_count in WARN_AT_SHORT:
                 action = ("warn", short_count)
@@ -574,7 +574,7 @@ async def _register_request(pool, chat_id: int, now: datetime):
                 "last_violation_at = $5, ban_until = $6, hourly_request_count = $7, "
                 "recent_requests = $8::jsonb WHERE chat_id = $1",
                 chat_id, violations, is_banned, banned_at, last_violation_at, ban_until,
-                hour_count, json.dumps(requests)
+                len(requests), json.dumps(requests)
             )
             return action
 
