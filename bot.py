@@ -3,6 +3,7 @@ import html
 import os
 import re
 import threading
+import time
 import traceback
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -31,6 +32,18 @@ LEVEL_THRESHOLDS = [0, 100, 300, 600, 1000]
 
 DEFAULT_TIME = "23:59"
 
+# --- НАСТРОЙКИ АНТИ-СПАМА ---
+RATE_LIMIT_SECONDS = 3  # Минимальный интервал между командами (уровень 1)
+MAX_VIOLATIONS = 3  # Максимум нарушений до бана
+
+# Уровень 2: скользящее окно (запросы за последний час)
+HOURLY_WARN_1 = 30  # Первое предупреждение
+HOURLY_WARN_2 = 60  # Второе предупреждение
+HOURLY_BAN = 90     # Бан при достижении
+
+# Словарь для быстрого доступа к времени последнего запроса (в памяти)
+user_last_request = {}
+
 bot = Bot(token=os.getenv('BOT_TOKEN'))
 dp = Dispatcher()
 db_pool = None
@@ -49,6 +62,7 @@ class AdminStates(StatesGroup):
     waiting_for_takexp_amount = State()
     waiting_for_userdeadlines_id = State()
     waiting_for_resetuser_id = State()
+    waiting_for_unban_id = State()
 
 
 def example_date() -> str:
@@ -256,6 +270,17 @@ async def init_db():
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 ''')
+                await conn.execute('''
+                    CREATE TABLE IF NOT EXISTS user_violations (
+                        chat_id BIGINT PRIMARY KEY,
+                        violation_count INTEGER DEFAULT 0,
+                        is_banned BOOLEAN DEFAULT FALSE,
+                        banned_at TIMESTAMP,
+                        last_violation_at TIMESTAMP,
+                        hourly_request_count INTEGER DEFAULT 0,
+                        hour_window_start TIMESTAMP
+                    )
+                ''')
                 migrations = [
                     "ALTER TABLE deadlines ADD COLUMN IF NOT EXISTS chat_id BIGINT",
                     "ALTER TABLE deadlines ADD COLUMN IF NOT EXISTS subject TEXT",
@@ -277,6 +302,16 @@ async def init_db():
                     "ALTER TABLE activity_logs ADD COLUMN IF NOT EXISTS action TEXT",
                     "ALTER TABLE activity_logs ADD COLUMN IF NOT EXISTS details TEXT",
                     "ALTER TABLE activity_logs ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                    "ALTER TABLE user_violations ADD COLUMN IF NOT EXISTS chat_id BIGINT",
+                    "ALTER TABLE user_violations ADD COLUMN IF NOT EXISTS violation_count INTEGER DEFAULT 0",
+                    "ALTER TABLE user_violations ADD COLUMN IF NOT EXISTS is_banned BOOLEAN DEFAULT FALSE",
+                    "ALTER TABLE user_violations ADD COLUMN IF NOT EXISTS banned_at TIMESTAMP",
+                    "ALTER TABLE user_violations ADD COLUMN IF NOT EXISTS last_violation_at TIMESTAMP",
+                    "ALTER TABLE user_violations ADD COLUMN IF NOT EXISTS hourly_request_count INTEGER DEFAULT 0",
+                    "ALTER TABLE user_violations ADD COLUMN IF NOT EXISTS hour_window_start TIMESTAMP",
+                    "UPDATE user_violations SET violation_count = 0 WHERE violation_count IS NULL",
+                    "UPDATE user_violations SET is_banned = FALSE WHERE is_banned IS NULL",
+                    "UPDATE user_violations SET hourly_request_count = 0 WHERE hourly_request_count IS NULL",
                     "ALTER TABLE users ALTER COLUMN group_number TYPE TEXT USING group_number::TEXT",
                     "UPDATE users SET xp = 0 WHERE xp IS NULL",
                     "UPDATE users SET level = 1 WHERE level IS NULL",
@@ -411,6 +446,122 @@ async def log_action(chat_id: int, user_name: str, action: str, details: str = "
             print(f"Ошибка log_action: {e}")
 
 
+# --- АНТИ-СПАМ ---
+BAN_TEXT = (
+    "🚫 Ты заблокирован за систематическое нарушение правил бота. "
+    "Обратись к администратору для разблокировки."
+)
+
+
+def rate_warn_text(violations: int) -> str:
+    return (
+        f"⚠️ Нарушение {violations} из {MAX_VIOLATIONS}. Ты отправляешь команды слишком часто "
+        f"(интервал менее {RATE_LIMIT_SECONDS} секунд). "
+        f"При {MAX_VIOLATIONS} нарушениях ты будешь заблокирован навсегда."
+    )
+
+
+def hourly_warn_text(violations: int, hourly: int) -> str:
+    return (
+        f"⚠️ Предупреждение {violations}/{MAX_VIOLATIONS}. Ты сделал {hourly} из {HOURLY_BAN} запросов "
+        f"за последний час. При достижении {HOURLY_BAN} — бан навсегда."
+    )
+
+
+async def check_spam(message: types.Message) -> bool:
+    """Защита от спама. Возвращает True, если запрос нужно прервать.
+    Админ не проверяется. Если БД недоступна — запрос пропускается."""
+    chat_id = message.chat.id
+    if is_admin(chat_id):
+        return False
+    pool = await get_db_pool()
+    if not pool:
+        return False
+
+    now = datetime.now(TZ).replace(tzinfo=None)
+    mono = time.monotonic()
+    event = None  # 'banned' | 'ban' | 'rate' | 'hourly_warn' | None (запрос в норме)
+    violations = 0
+    hourly = 0
+    try:
+        async with pool.acquire() as conn:
+            # Транзакция с FOR UPDATE — чтобы параллельные команды не сбили счётчики
+            async with conn.transaction():
+                await conn.execute(
+                    "INSERT INTO user_violations (chat_id) VALUES ($1) ON CONFLICT (chat_id) DO NOTHING",
+                    chat_id
+                )
+                row = await conn.fetchrow(
+                    "SELECT violation_count, is_banned, banned_at, last_violation_at, "
+                    "hourly_request_count, hour_window_start FROM user_violations "
+                    "WHERE chat_id = $1 FOR UPDATE",
+                    chat_id
+                )
+                old_violations = row['violation_count'] or 0
+                violations = old_violations
+                hourly = row['hourly_request_count'] or 0
+                window_start = row['hour_window_start']
+                banned_at = row['banned_at']
+                last_violation_at = row['last_violation_at']
+
+                if row['is_banned']:
+                    event = "banned"
+                else:
+                    last = user_last_request.get(chat_id)
+                    if last is not None and mono - last < RATE_LIMIT_SECONDS:
+                        # Уровень 1: команды слишком часто. Запрос отклоняем, отметку времени не сдвигаем
+                        event = "rate"
+                        violations += 1
+                    else:
+                        user_last_request[chat_id] = mono
+                        # Уровень 2: окно в час отсчитывается от первого запроса в нём
+                        if window_start is None or now - window_start >= timedelta(hours=1):
+                            window_start, hourly = now, 0
+                        hourly += 1
+                        if hourly >= HOURLY_BAN:
+                            event = "ban"
+                        elif hourly in (HOURLY_WARN_1, HOURLY_WARN_2):
+                            event = "hourly_warn"
+                            violations += 1
+
+                    if event in ("rate", "hourly_warn") and violations >= MAX_VIOLATIONS:
+                        event = "ban"
+
+                    if violations != old_violations:
+                        last_violation_at = now
+                    if event == "ban":
+                        banned_at = now
+                    await conn.execute(
+                        "UPDATE user_violations SET violation_count = $2, is_banned = $3, banned_at = $4, "
+                        "last_violation_at = $5, hourly_request_count = $6, hour_window_start = $7 "
+                        "WHERE chat_id = $1",
+                        chat_id, violations, event == "ban", banned_at, last_violation_at,
+                        hourly, window_start
+                    )
+    except Exception as e:
+        print(f"Ошибка check_spam: {e!r}")
+        return False
+
+    if event is None:
+        return False
+    username = message.from_user.username or "anon"
+    if event == "banned":
+        await message.answer(BAN_TEXT)
+        return True
+    if event == "ban":
+        await log_action(chat_id, username, "ban", f"Нарушений: {violations}, запросов за час: {hourly}")
+        await message.answer(BAN_TEXT)
+        return True
+    if event == "rate":
+        await log_action(chat_id, username, "spam_warn", f"Частые команды, нарушение {violations}/{MAX_VIOLATIONS}")
+        await message.answer(rate_warn_text(violations))
+        return True
+    # hourly_warn: предупреждаем, но сам запрос пропускаем
+    await log_action(chat_id, username, "spam_warn", f"За час: {hourly}, нарушение {violations}/{MAX_VIOLATIONS}")
+    await message.answer(hourly_warn_text(violations, hourly))
+    return False
+
+
 # --- КЛАВИАТУРЫ ---
 BTN_ADD = "➕ Добавить дедлайн"
 BTN_LIST = "📋 Мои дедлайны"
@@ -430,6 +581,8 @@ BTN_GIVEXP = "💰 Начислить XP"
 BTN_TAKEXP = "📉 Списать XP"
 BTN_USERDEADLINES = "📋 Дедлайны юзера"
 BTN_RESETUSER = "🗑️ Сбросить пользователя"
+BTN_VIOLATIONS = "🚨 Нарушители"
+BTN_UNBAN = "🔓 Разбанить"
 BTN_BACK = "◀️ Главное меню"
 
 
@@ -457,6 +610,7 @@ def get_admin_keyboard():
             [KeyboardButton(text=BTN_BROADCAST)],
             [KeyboardButton(text=BTN_GIVEXP), KeyboardButton(text=BTN_TAKEXP)],
             [KeyboardButton(text=BTN_USERDEADLINES), KeyboardButton(text=BTN_RESETUSER)],
+            [KeyboardButton(text=BTN_VIOLATIONS), KeyboardButton(text=BTN_UNBAN)],
             [KeyboardButton(text=BTN_BACK)],
         ],
         resize_keyboard=True,
@@ -590,6 +744,8 @@ async def process_register_non_text(message: types.Message):
 @dp.message(Command('levels'))
 @dp.message(F.text == BTN_LEVELS)
 async def cmd_levels(message: types.Message):
+    if await check_spam(message):
+        return
     pool = await get_db_pool()
     user_xp = 0
     if pool:
@@ -849,6 +1005,8 @@ async def process_resetuser_id(message: types.Message, state: FSMContext):
             await conn.execute("DELETE FROM deadlines WHERE chat_id = $1", target_id)
             # Удаляем профиль
             await conn.execute("DELETE FROM users WHERE chat_id = $1", target_id)
+            # Удаляем нарушения/бан
+            await conn.execute("DELETE FROM user_violations WHERE chat_id = $1", target_id)
 
         await message.answer(
             f"✅ Пользователь <b>{esc(name)}</b> (ID: {target_id}) полностью удалён!\n"
@@ -939,6 +1097,8 @@ def add_usage() -> str:
 
 @dp.message(Command('add'))
 async def cmd_add(message: types.Message):
+    if await check_spam(message):
+        return
     if not await check_registered(message):
         return
     args = message.text.split(maxsplit=1)
@@ -1014,6 +1174,8 @@ async def cmd_add(message: types.Message):
 
 @dp.message(Command('list'))
 async def cmd_list(message: types.Message):
+    if await check_spam(message):
+        return
     if not await check_registered(message):
         return
     pool = await get_db_pool()
@@ -1054,6 +1216,8 @@ async def cmd_list(message: types.Message):
 
 @dp.message(Command('done'))
 async def cmd_done(message: types.Message):
+    if await check_spam(message):
+        return
     if not await check_registered(message):
         return
     args = message.text.split()
@@ -1099,6 +1263,8 @@ async def cmd_done(message: types.Message):
 
 @dp.message(Command('delete'))
 async def cmd_delete(message: types.Message):
+    if await check_spam(message):
+        return
     if not await check_registered(message):
         return
     args = message.text.split()
@@ -1132,6 +1298,8 @@ async def cmd_delete(message: types.Message):
 
 @dp.message(Command('check'))
 async def cmd_check(message: types.Message):
+    if await check_spam(message):
+        return
     if not await check_registered(message):
         return
     await message.answer("🔍 <b>Проверяю дедлайны...</b>", parse_mode="HTML")
@@ -1144,6 +1312,8 @@ async def cmd_check(message: types.Message):
 
 @dp.message(Command('profile'))
 async def cmd_profile(message: types.Message):
+    if await check_spam(message):
+        return
     if not await check_registered(message):
         return
     pool = await get_db_pool()
@@ -1193,6 +1363,8 @@ async def cmd_profile(message: types.Message):
 
 @dp.message(Command('rating'))
 async def cmd_rating(message: types.Message):
+    if await check_spam(message):
+        return
     pool = await get_db_pool()
     if not pool:
         await message.answer("⚠️ База данных недоступна.")
@@ -1444,6 +1616,8 @@ async def cmd_resetuser(message: types.Message):
             await conn.execute("DELETE FROM deadlines WHERE chat_id = $1", target_id)
             # Удаляем профиль пользователя
             await conn.execute("DELETE FROM users WHERE chat_id = $1", target_id)
+            # Удаляем нарушения/бан
+            await conn.execute("DELETE FROM user_violations WHERE chat_id = $1", target_id)
 
         await message.answer(f"✅ Пользователь/группа с ID <code>{target_id}</code> полностью удалён из базы данных!", parse_mode="HTML")
         await log_action(message.chat.id, "admin", "resetuser", f"Target: {target_id}")
@@ -1636,6 +1810,138 @@ async def btn_admin_userdeadlines(message: types.Message, state: FSMContext):
         "Отмена: /cancel",
         parse_mode="HTML"
     )
+
+
+# --- АДМИН: нарушители и разбан ---
+async def admin_violations(message: types.Message):
+    pool = await get_db_pool()
+    if not pool:
+        await message.answer("⚠️ База данных недоступна")
+        return
+    try:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT v.chat_id, v.violation_count, v.is_banned, v.banned_at, v.hourly_request_count, "
+                "u.full_name, u.username FROM user_violations v "
+                "LEFT JOIN users u ON u.chat_id = v.chat_id "
+                "WHERE v.is_banned OR v.violation_count > 0 "
+                "ORDER BY v.is_banned DESC, v.violation_count DESC LIMIT 50"
+            )
+        if not rows:
+            await message.answer("✅ Нарушителей нет.")
+            return
+        text = f"🚨 <b>Нарушители ({len(rows)}):</b>\n\n"
+        for row in rows:
+            name = row['full_name'] or row['username'] or "Неизвестно"
+            status = "🚫 Забанен" if row['is_banned'] else f"⚠️ Нарушений: {row['violation_count']}"
+            banned_time = row['banned_at'].strftime("%d.%m %H:%M") if row['banned_at'] else "—"
+            text += (
+                f"• ID: <code>{row['chat_id']}</code> — {esc(name)}\n"
+                f"  Статус: {status} | За час: {row['hourly_request_count']}\n"
+                f"  Забанен: {banned_time}\n\n"
+            )
+
+        await send_long(message, text, parse_mode="HTML")
+    except Exception as e:
+        await report_error(message, "списка нарушений", e)
+
+
+async def do_unban(message: types.Message, target_id: int):
+    pool = await get_db_pool()
+    if not pool:
+        await message.answer("⚠️ База данных недоступна", reply_markup=get_admin_keyboard())
+        return
+    try:
+        async with pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE user_violations SET violation_count = 0, is_banned = FALSE, banned_at = NULL, "
+                "last_violation_at = NULL, hourly_request_count = 0, hour_window_start = NULL "
+                "WHERE chat_id = $1",
+                target_id
+            )
+        if result == "UPDATE 0":
+            await message.answer(
+                f"❌ Пользователь с ID {target_id} не найден в списке нарушений.",
+                reply_markup=get_admin_keyboard()
+            )
+            return
+        user_last_request.pop(target_id, None)
+        await message.answer(
+            f"✅ Пользователь с ID {target_id} разбанен. Все нарушения сброшены.",
+            reply_markup=get_admin_keyboard()
+        )
+        await log_action(message.chat.id, "admin", "unban", f"Target: {target_id}")
+    except Exception as e:
+        await report_error(message, "разбана", e)
+
+
+@dp.message(Command('violations'))
+async def cmd_violations(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    await admin_violations(message)
+
+
+@dp.message(Command('unban'))
+async def cmd_unban(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    args = message.text.split()
+    if len(args) < 2:
+        await message.answer(
+            "❌ Формат: /unban &lt;chat_id&gt;\nПример: <code>/unban 123456789</code>",
+            parse_mode="HTML"
+        )
+        return
+    try:
+        target_id = int(args[1])
+    except ValueError:
+        await message.answer("❌ ID должен быть числом.")
+        return
+    await do_unban(message, target_id)
+
+
+@dp.message(F.text == BTN_VIOLATIONS)
+async def btn_admin_violations(message: types.Message):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    await admin_violations(message)
+
+
+@dp.message(F.text == BTN_UNBAN)
+async def btn_admin_unban(message: types.Message, state: FSMContext):
+    if not is_admin(message.chat.id):
+        await message.answer("⛔ Доступ запрещён!")
+        return
+    await state.set_state(AdminStates.waiting_for_unban_id)
+    await message.answer(
+        "🔓 <b>Разбанить пользователя</b>\n\n"
+        "Введи ID пользователя (chat_id):\n"
+        "Пример: <code>123456789</code>\n\n"
+        "Отмена: /cancel",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(AdminStates.waiting_for_unban_id, F.text)
+async def process_unban_id(message: types.Message, state: FSMContext):
+    if not is_admin(message.chat.id):
+        await state.clear()
+        return
+    if message.text.strip().startswith("/"):
+        await state.clear()
+        await message.answer("Операция отменена.", reply_markup=get_admin_keyboard())
+        return
+    try:
+        target_id = int(message.text.strip())
+    except ValueError:
+        await message.answer("❌ ID должен быть числом. Попробуй ещё раз или /cancel для отмены.")
+        return
+    await state.clear()
+    await do_unban(message, target_id)
 
 
 # --- НАПОМИНАНИЯ ---
