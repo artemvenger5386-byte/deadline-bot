@@ -1757,10 +1757,11 @@ async def btn_help(message: types.Message):
 
 @dp.message(F.text == BTN_BACK)
 async def btn_back(message: types.Message):
-    kb = get_admin_keyboard() if is_admin(message.chat.id) else get_main_keyboard()
+    # Всегда показываем обычное меню при нажатии "Главное меню"
+    # Админ-панель доступна по команде /admin
     await message.answer(
         "🏠 <b>Главное меню</b>\n\nВыбери действие:",
-        reply_markup=kb,
+        reply_markup=get_main_keyboard(),
         parse_mode="HTML"
     )
 
